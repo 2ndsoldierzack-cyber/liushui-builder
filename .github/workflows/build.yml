@@ -1,4 +1,4 @@
-# liushui-buildername: Build Liushui IPA
+name: Build Liushui IPA
 
 on:
   workflow_dispatch:
