@@ -1,0 +1,1389 @@
+# liushui-buildername: Build Liushui IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Write sources
+        run: |
+          mkdir -p Sources Support Tools
+          cat > project.yml <<'YAML_EOF'
+          name: LedgerFlow
+          options:
+            bundleIdPrefix: com.liuliang
+            deploymentTarget:
+              iOS: "17.0"
+            createIntermediateGroups: true
+          settings:
+            base:
+              SWIFT_VERSION: "5.0"
+          targets:
+            LedgerFlow:
+              type: application
+              platform: iOS
+              deploymentTarget: "17.0"
+              sources:
+                - path: Sources
+              info:
+                path: Support/Info.plist
+                properties:
+                  CFBundleDisplayName: 流水
+                  CFBundleShortVersionString: "1.0"
+                  CFBundleVersion: "1"
+                  LSRequiresIPhoneOS: true
+                  UILaunchScreen: {}
+                  UISupportedInterfaceOrientations:
+                    - UIInterfaceOrientationPortrait
+                  CFBundleURLTypes:
+                    - CFBundleURLName: com.liuliang.ledger
+                      CFBundleURLSchemes:
+                        - liushui
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.liuliang.ledger
+                  TARGETED_DEVICE_FAMILY: "1"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+                  CODE_SIGNING_ALLOWED: "NO"
+                  CODE_SIGNING_REQUIRED: "NO"
+                  CODE_SIGN_IDENTITY: ""
+                  ONLY_ACTIVE_ARCH: "NO"
+          YAML_EOF
+          cat > Sources/LedgerFlow.swift <<'SWIFT_EOF'
+          import SwiftUI
+          import AppIntents
+          import Foundation
+
+          // MARK: - 数据模型
+
+          struct Entry: Codable, Identifiable, Hashable {
+              var id: UUID = UUID()
+              var amount: Double
+              var merchant: String
+              var category: String
+              var channel: String
+              var note: String = ""
+              var date: Date = Date()
+              var raw: String = ""
+          }
+
+          enum Categories {
+              static let all: [String] = ["订阅", "餐饮", "交通", "购物", "日用", "娱乐", "医疗", "居住", "转账", "其他"]
+
+              static func symbol(_ name: String) -> String {
+                  switch name {
+                  case "订阅": return "repeat.circle"
+                  case "餐饮": return "fork.knife"
+                  case "交通": return "car"
+                  case "购物": return "bag"
+                  case "日用": return "cart"
+                  case "娱乐": return "gamecontroller"
+                  case "医疗": return "cross.case"
+                  case "居住": return "house"
+                  case "转账": return "arrow.left.arrow.right"
+                  default: return "circle.dashed"
+                  }
+              }
+          }
+
+          enum Fmt {
+              static func money(_ value: Double) -> String {
+                  let f = NumberFormatter()
+                  f.numberStyle = .decimal
+                  f.minimumFractionDigits = 2
+                  f.maximumFractionDigits = 2
+                  return f.string(from: NSNumber(value: value)) ?? String(format: "%.2f", value)
+              }
+
+              static func day(_ date: Date) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "M月d日 EEEE"
+                  f.locale = Locale(identifier: "zh_Hans_CN")
+                  return f.string(from: date)
+              }
+
+              static func time(_ date: Date) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "HH:mm"
+                  return f.string(from: date)
+              }
+          }
+
+          // MARK: - 数据仓库
+
+          final class Store: ObservableObject {
+              static let shared = Store()
+
+              @Published private(set) var entries: [Entry] = []
+              private let fileURL: URL
+
+              init() {
+                  let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                  try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+                  fileURL = base.appendingPathComponent("ledger.json")
+                  load()
+              }
+
+              private func load() {
+                  let decoder = JSONDecoder()
+                  decoder.dateDecodingStrategy = .iso8601
+                  guard let data = try? Data(contentsOf: fileURL),
+                        let decoded = try? decoder.decode([Entry].self, from: data) else { return }
+                  entries = decoded.sorted { $0.date > $1.date }
+              }
+
+              private func persist() {
+                  let encoder = JSONEncoder()
+                  encoder.dateEncodingStrategy = .iso8601
+                  guard let data = try? encoder.encode(entries) else { return }
+                  try? data.write(to: fileURL, options: .atomic)
+              }
+
+              @discardableResult
+              func add(_ entry: Entry) -> Bool {
+                  if entries.contains(where: {
+                      abs($0.amount - entry.amount) < 0.001 &&
+                      $0.merchant == entry.merchant &&
+                      abs($0.date.timeIntervalSince(entry.date)) < 180
+                  }) {
+                      return false
+                  }
+                  entries.append(entry)
+                  entries.sort { $0.date > $1.date }
+                  persist()
+                  return true
+              }
+
+              func delete(_ entry: Entry) {
+                  entries.removeAll { $0.id == entry.id }
+                  persist()
+              }
+
+              func clear() {
+                  entries.removeAll()
+                  persist()
+              }
+
+              func range(_ from: Date, _ to: Date) -> [Entry] {
+                  entries.filter { $0.date >= from && $0.date < to }
+              }
+
+              var todayTotal: Double {
+                  let cal = Calendar.current
+                  return entries.filter { cal.isDateInToday($0.date) }.reduce(0) { $0 + $1.amount }
+              }
+
+              func csv() -> String {
+                  var lines = ["日期,时间,金额,商户,分类,渠道,备注"]
+                  let df = DateFormatter()
+                  df.dateFormat = "yyyy-MM-dd"
+                  for e in entries {
+                      let fields = [df.string(from: e.date), Fmt.time(e.date), String(format: "%.2f", e.amount), e.merchant, e.category, e.channel, e.note]
+                      lines.append(fields.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }.joined(separator: ","))
+                  }
+                  return lines.joined(separator: "\n")
+              }
+          }
+
+          // MARK: - 周期
+
+          enum Period: String, CaseIterable, Identifiable {
+              case today = "今天"
+              case week = "本周"
+              case month = "本月"
+              case year = "今年"
+
+              var id: String { rawValue }
+
+              func interval(_ now: Date = Date()) -> (Date, Date) {
+                  let cal = Calendar.current
+                  switch self {
+                  case .today:
+                      let start = cal.startOfDay(for: now)
+                      return (start, cal.date(byAdding: .day, value: 1, to: start) ?? now)
+                  case .week:
+                      let start = cal.dateInterval(of: .weekOfYear, for: now)?.start ?? cal.startOfDay(for: now)
+                      return (start, cal.date(byAdding: .weekOfYear, value: 1, to: start) ?? now)
+                  case .month:
+                      let start = cal.dateInterval(of: .month, for: now)?.start ?? cal.startOfDay(for: now)
+                      return (start, cal.date(byAdding: .month, value: 1, to: start) ?? now)
+                  case .year:
+                      let start = cal.dateInterval(of: .year, for: now)?.start ?? cal.startOfDay(for: now)
+                      return (start, cal.date(byAdding: .year, value: 1, to: start) ?? now)
+                  }
+              }
+          }
+
+          // MARK: - 解析器
+
+          enum BillParser {
+
+              static func parse(_ text: String) -> Entry? {
+                  let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                  guard !body.isEmpty else { return nil }
+                  if body.contains("已收款") || body.contains("收款到账") || body.contains("收入") || body.contains("退款") { return nil }
+                  guard let parsedAmount = amount(from: body), parsedAmount > 0 else { return nil }
+                  let merchantName = merchant(from: body)
+                  let payChannel = channel(from: body)
+                  let cat = category(merchant: merchantName, text: body)
+                  return Entry(amount: parsedAmount, merchant: merchantName, category: cat, channel: payChannel, note: "", date: date(from: body), raw: String(body.prefix(400)))
+              }
+
+              static func manual(amount: Double, text: String) -> Entry {
+                  let name = text.isEmpty ? "手动记账" : merchant(from: text)
+                  return Entry(amount: amount, merchant: name, category: category(merchant: name, text: text), channel: channel(from: text), raw: String(text.prefix(400)))
+              }
+
+              static func amount(from text: String) -> Double? {
+                  let patterns = [
+                      "[¥￥]\\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)",
+                      "([0-9]+(?:\\.[0-9]{1,2})?)\\s*元",
+                      "金额[:：]?\\s*([0-9]+(?:\\.[0-9]{1,2})?)",
+                      "([0-9]+\\.[0-9]{2})"
+                  ]
+                  for p in patterns {
+                      if let raw = group(p, 1, in: text),
+                         let value = Double(raw.replacingOccurrences(of: ",", with: "")),
+                         value > 0, value < 1_000_000 {
+                          return value
+                      }
+                  }
+                  return nil
+              }
+
+              static func merchant(from text: String) -> String {
+                  let patterns = [
+                      "(?:付款给|转账给|转账到|收款方|收款人|商户全称|商户名称)[:：\\s]*([^\\n，,。]{1,24})",
+                      "扫(?:二维码)?付款[-—·]?([^\\n，,。]{1,24})",
+                      "(?:向)([^\\n，,。]{1,24})(?:付款|转账)"
+                  ]
+                  for p in patterns {
+                      if let found = group(p, 1, in: text)?.trimmingCharacters(in: .whitespacesAndNewlines), !found.isEmpty {
+                          return found
+                      }
+                  }
+                  return fallbackMerchant(text)
+              }
+
+              private static func fallbackMerchant(_ text: String) -> String {
+                  let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+                  for line in lines where line.count >= 2 && line.count <= 24 {
+                      if line.contains("¥") || line.contains("￥") || line.contains("元") || line.contains("支付") || line.contains("账单") || line.contains("交易") { continue }
+                      if line.rangeOfCharacter(from: CharacterSet(charactersIn: "0123456789")) != nil { continue }
+                      return line
+                  }
+                  return "未识别商户"
+              }
+
+              static func channel(from text: String) -> String {
+                  if text.contains("支付宝") || text.contains("花呗") || text.contains("余额宝") { return "支付宝" }
+                  if text.contains("微信") || text.contains("零钱") { return "微信" }
+                  return "手动"
+              }
+
+              static func date(from text: String) -> Date {
+                  let cal = Calendar.current
+                  let now = Date()
+
+                  if let g = groups("(\\d{4})年(\\d{1,2})月(\\d{1,2})日\\s*(\\d{1,2})[:：](\\d{2})", in: text), g.count == 5,
+                     let y = Int(g[0]), let mo = Int(g[1]), let d = Int(g[2]), let h = Int(g[3]), let mi = Int(g[4]) {
+                      var c = DateComponents()
+                      c.year = y; c.month = mo; c.day = d; c.hour = h; c.minute = mi
+                      if let parsed = cal.date(from: c) { return parsed }
+                  }
+
+                  if let g = groups("(\\d{4})[-/](\\d{1,2})[-/](\\d{1,2})\\s*(\\d{1,2})[:：](\\d{2})", in: text), g.count == 5,
+                     let y = Int(g[0]), let mo = Int(g[1]), let d = Int(g[2]), let h = Int(g[3]), let mi = Int(g[4]) {
+                      var c = DateComponents()
+                      c.year = y; c.month = mo; c.day = d; c.hour = h; c.minute = mi
+                      if let parsed = cal.date(from: c) { return parsed }
+                  }
+
+                  if let g = groups("(\\d{1,2})[:：](\\d{2})", in: text), g.count == 2,
+                     let h = Int(g[0]), let mi = Int(g[1]) {
+                      var c = cal.dateComponents([.year, .month, .day], from: now)
+                      c.hour = h; c.minute = mi
+                      if let parsed = cal.date(from: c) { return parsed }
+                  }
+
+                  return now
+              }
+
+              static func category(merchant: String, text: String) -> String {
+                  let haystack = merchant + " " + text
+                  let rules: [(String, [String])] = [
+                      ("订阅", ["会员", "订阅", "续费", "iCloud", "Netflix", "Spotify", "腾讯视频", "爱奇艺", "优酷", "ChatGPT", "Apple Music", "包月", "年费", "WPS", "百度网盘"]),
+                      ("餐饮", ["餐", "饭", "食", "咖啡", "奶茶", "美团", "饿了么", "肯德基", "麦当劳", "星巴克", "烧烤", "火锅", "面馆"]),
+                      ("交通", ["地铁", "公交", "打车", "滴滴", "高德", "加油", "停车", "高铁", "火车", "机票", "单车", "哈啰"]),
+                      ("购物", ["淘宝", "天猫", "京东", "拼多多", "超市", "商场", "唯品会", "服饰", "优衣库", "小米"]),
+                      ("日用", ["便利店", "药", "日用", "沃尔玛", "盒马", "菜市场", "名创"]),
+                      ("娱乐", ["电影", "游戏", "KTV", "演出", "票务", "Steam", "网吧"]),
+                      ("医疗", ["医院", "诊所", "挂号", "体检", "药房"]),
+                      ("居住", ["房租", "物业", "水费", "电费", "燃气", "宽带", "话费"]),
+                      ("转账", ["转账", "红包", "还款"])
+                  ]
+                  for (name, keys) in rules {
+                      for key in keys where haystack.localizedCaseInsensitiveContains(key) {
+                          return name
+                      }
+                  }
+                  return "其他"
+              }
+
+              // MARK: 正则工具
+
+              private static func group(_ pattern: String, _ index: Int, in text: String) -> String? {
+                  guard let r = groups(pattern, in: text), r.count >= index else { return nil }
+                  return r[index - 1]
+              }
+
+              private static func groups(_ pattern: String, in text: String) -> [String]? {
+                  guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+                  let ns = text as NSString
+                  guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+                  var out: [String] = []
+                  for i in 1..<match.numberOfRanges {
+                      let range = match.range(at: i)
+                      out.append(range.location == NSNotFound ? "" : ns.substring(with: range))
+                  }
+                  return out
+              }
+          }
+
+          // MARK: - 快捷指令入口
+
+          struct RecordFromTextIntent: AppIntent {
+              static var title: LocalizedStringResource = "从截图文字记账"
+              static var description: IntentDescription? = IntentDescription("传入截图 OCR 出来的文字，自动识别金额、商户和渠道并记账。")
+
+              @Parameter(title: "识别到的文字")
+              var text: String
+
+              @Parameter(title: "金额（可选）")
+              var amount: Double?
+
+              init() {}
+
+              func perform() async throws -> some IntentResult & ProvidesDialog {
+                  let entry: Entry?
+                  if let value = amount, value > 0 {
+                      entry = BillParser.manual(amount: value, text: text)
+                  } else {
+                      entry = BillParser.parse(text)
+                  }
+
+                  guard let parsed = entry else {
+                      return .result(dialog: "没有识别出金额，确认文字里包含 ¥ 金额")
+                  }
+
+                  let inserted = await MainActor.run { Store.shared.add(parsed) }
+                  if inserted {
+                      return .result(dialog: "已记一笔：\(parsed.merchant) \(Fmt.money(parsed.amount)) 元")
+                  } else {
+                      return .result(dialog: "这笔看起来重复了，已跳过")
+                  }
+              }
+          }
+
+          struct LedgerShortcuts: AppShortcutsProvider {
+              static var appShortcuts: [AppShortcut] {
+                  AppShortcut(
+                      intent: RecordFromTextIntent(),
+                      phrases: ["用\(.applicationName)记账", "记一笔到\(.applicationName)"],
+                      shortTitle: "从文字记账",
+                      systemImageName: "text.viewfinder"
+                  )
+              }
+          }
+
+          // MARK: - 设计
+
+          enum Theme {
+              static let accent = Color(red: 0.13, green: 0.62, blue: 0.55)
+              static let warn = Color(red: 0.91, green: 0.44, blue: 0.32)
+              static let card = Color(uiColor: .secondarySystemGroupedBackground)
+              static let page = Color(uiColor: .systemGroupedBackground)
+              static let radius: CGFloat = 18
+          }
+
+          struct CardBackground: ViewModifier {
+              func body(content: Content) -> some View {
+                  content
+                      .padding(16)
+                      .background(Theme.card)
+                      .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                      .overlay(
+                          RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
+                              .strokeBorder(Color.primary.opacity(0.05), lineWidth: 0.5)
+                      )
+              }
+          }
+
+          extension View {
+              func cardStyle() -> some View { modifier(CardBackground()) }
+          }
+
+          struct PressableStyle: ButtonStyle {
+              func makeBody(configuration: Configuration) -> some View {
+                  configuration.label
+                      .scaleEffect(configuration.isPressed ? 0.97 : 1)
+                      .opacity(configuration.isPressed ? 0.75 : 1)
+                      .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+              }
+          }
+
+          // MARK: - 根视图
+
+          struct RootView: View {
+              @EnvironmentObject var store: Store
+              @State private var tab: Tab = .home
+              @State private var showingAdd = false
+
+              enum Tab: String, CaseIterable {
+                  case home = "概览"
+                  case detail = "明细"
+                  case stats = "统计"
+                  case settings = "设置"
+
+                  var icon: String {
+                      switch self {
+                      case .home: return "chart.pie"
+                      case .detail: return "list.bullet"
+                      case .stats: return "chart.bar"
+                      case .settings: return "gearshape"
+                      }
+                  }
+              }
+
+              var body: some View {
+                  ZStack(alignment: .bottom) {
+                      Theme.page.ignoresSafeArea()
+
+                      Group {
+                          switch tab {
+                          case .home: HomeView(showingAdd: $showingAdd)
+                          case .detail: DetailView()
+                          case .stats: StatsView()
+                          case .settings: SettingsView()
+                          }
+                      }
+
+                      bottomBar
+                  }
+                  .sheet(isPresented: $showingAdd) {
+                      AddEntryView()
+                          .environmentObject(store)
+                  }
+                  .onOpenURL { url in
+                      handle(url)
+                  }
+              }
+
+              private var bottomBar: some View {
+                  HStack(spacing: 0) {
+                      ForEach(Tab.allCases, id: \.self) { item in
+                          Button {
+                              withAnimation(.easeOut(duration: 0.15)) { tab = item }
+                          } label: {
+                              VStack(spacing: 4) {
+                                  Image(systemName: item.icon)
+                                      .font(.system(size: 17, weight: tab == item ? .semibold : .regular))
+                                  Text(item.rawValue)
+                                      .font(.system(size: 10, weight: .medium))
+                              }
+                              .foregroundStyle(tab == item ? Theme.accent : Color.secondary)
+                              .frame(maxWidth: .infinity)
+                              .contentShape(Rectangle())
+                          }
+                          .buttonStyle(PressableStyle())
+                      }
+
+                      Button {
+                          showingAdd = true
+                      } label: {
+                          Image(systemName: "plus")
+                              .font(.system(size: 18, weight: .semibold))
+                              .foregroundStyle(.white)
+                              .frame(width: 44, height: 44)
+                              .background(Theme.accent, in: Circle())
+                              .frame(maxWidth: .infinity)
+                      }
+                      .buttonStyle(PressableStyle())
+                  }
+                  .padding(.top, 10)
+                  .padding(.bottom, 4)
+                  .padding(.horizontal, 8)
+                  .background(.bar)
+                  .overlay(alignment: .top) {
+                      Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5)
+                  }
+              }
+
+              private func handle(_ url: URL) {
+                  guard url.scheme == "liushui" else { return }
+                  let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                  let text = items.first(where: { $0.name == "text" })?.value ?? ""
+                  let amountString = items.first(where: { $0.name == "amount" })?.value
+                  if let amountString, let value = Double(amountString) {
+                      _ = store.add(BillParser.manual(amount: value, text: text))
+                  } else if let entry = BillParser.parse(text) {
+                      _ = store.add(entry)
+                  }
+                  tab = .home
+              }
+          }
+
+          // MARK: - 概览
+
+          struct HomeView: View {
+              @EnvironmentObject var store: Store
+              @Binding var showingAdd: Bool
+              @State private var period: Period = .month
+
+              private var interval: (Date, Date) { period.interval() }
+
+              private var entries: [Entry] {
+                  store.range(interval.0, interval.1)
+              }
+
+              private var total: Double {
+                  entries.reduce(0) { $0 + $1.amount }
+              }
+
+              private var byCategory: [(String, Double)] {
+                  Dictionary(grouping: entries, by: { $0.category })
+                      .map { ($0.key, $0.value.reduce(0) { $0 + $1.amount }) }
+                      .sorted { $0.1 > $1.1 }
+              }
+
+              private var last7: [(String, Double)] {
+                  let cal = Calendar.current
+                  var out: [(String, Double)] = []
+                  for offset in stride(from: 6, through: 0, by: -1) {
+                      guard let day = cal.date(byAdding: .day, value: -offset, to: Date()) else { continue }
+                      let start = cal.startOfDay(for: day)
+                      let end = cal.date(byAdding: .day, value: 1, to: start) ?? start
+                      let sum = store.range(start, end).reduce(0) { $0 + $1.amount }
+                      let f = DateFormatter()
+                      f.dateFormat = "d"
+                      out.append((f.string(from: day), sum))
+                  }
+                  return out
+              }
+
+              var body: some View {
+                  ScrollView {
+                      VStack(alignment: .leading, spacing: 16) {
+                          header
+                          periodPicker
+
+                          VStack(alignment: .leading, spacing: 10) {
+                              Text("近 7 天").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                              BarChart(data: last7, height: 84)
+                          }
+                          .cardStyle()
+
+                          if !byCategory.isEmpty {
+                              categoryCard
+                          }
+
+                          recentCard
+                      }
+                      .padding(.horizontal, 16)
+                      .padding(.top, 8)
+                      .padding(.bottom, 100)
+                  }
+                  .scrollIndicators(.hidden)
+              }
+
+              private var header: some View {
+                  VStack(alignment: .leading, spacing: 6) {
+                      Text(period == .today ? "今日支出" : "\(period.rawValue)支出")
+                          .font(.system(size: 13, weight: .medium))
+                          .foregroundStyle(.secondary)
+
+                      HStack(alignment: .firstTextBaseline, spacing: 4) {
+                          Text("¥")
+                              .font(.system(size: 22, weight: .medium, design: .rounded))
+                              .foregroundStyle(.secondary)
+                          Text(Fmt.money(total))
+                              .font(.system(size: 40, weight: .semibold, design: .rounded))
+                              .monospacedDigit()
+                              .contentTransition(.numericText())
+                      }
+
+                      Text("\(entries.count) 笔记录 · 今日已记 \(Fmt.money(store.todayTotal)) 元")
+                          .font(.system(size: 12))
+                          .foregroundStyle(.secondary)
+                  }
+                  .padding(.top, 12)
+              }
+
+              private var periodPicker: some View {
+                  HStack(spacing: 4) {
+                      ForEach(Period.allCases) { item in
+                          Button {
+                              withAnimation(.easeOut(duration: 0.15)) { period = item }
+                          } label: {
+                              Text(item.rawValue)
+                                  .font(.system(size: 12, weight: .medium))
+                                  .foregroundStyle(period == item ? Color.white : Color.secondary)
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 7)
+                                  .background(period == item ? Theme.accent : Color.clear, in: Capsule())
+                          }
+                          .buttonStyle(.plain)
+                      }
+                  }
+                  .padding(3)
+                  .background(Color.primary.opacity(0.05), in: Capsule())
+              }
+
+              private var topCategories: [(String, Double)] {
+                  Array(byCategory.prefix(5))
+              }
+
+              private var categoryCard: some View {
+                  VStack(alignment: .leading, spacing: 14) {
+                      Text("分类构成").font(.system(size: 13, weight: .semibold))
+                      ForEach(topCategories.indices, id: \.self) { index in
+                          VStack(spacing: 6) {
+                              HStack {
+                                  Image(systemName: Categories.symbol(topCategories[index].0))
+                                      .font(.system(size: 11))
+                                      .foregroundStyle(Theme.accent)
+                                      .frame(width: 16)
+                                  Text(topCategories[index].0).font(.system(size: 13))
+                                  Spacer()
+                                  Text("¥\(Fmt.money(topCategories[index].1))")
+                                      .font(.system(size: 13, weight: .medium, design: .rounded))
+                                      .monospacedDigit()
+                              }
+                              GeometryReader { geo in
+                                  ZStack(alignment: .leading) {
+                                      Capsule().fill(Color.primary.opacity(0.06))
+                                      Capsule()
+                                          .fill(Theme.accent.opacity(0.85))
+                                          .frame(width: max(3, geo.size.width * CGFloat(topCategories[index].1 / max(total, 0.01))))
+                                  }
+                              }
+                              .frame(height: 5)
+                          }
+                      }
+                  }
+                  .cardStyle()
+              }
+
+              private var recentCard: some View {
+                  VStack(alignment: .leading, spacing: 12) {
+                      HStack {
+                          Text("最近记录").font(.system(size: 13, weight: .semibold))
+                          Spacer()
+                          Text("共 \(store.entries.count) 笔").font(.system(size: 11)).foregroundStyle(.secondary)
+                      }
+                      if store.entries.isEmpty {
+                          EmptyHint()
+                      } else {
+                          ForEach(Array(store.entries.prefix(5))) { entry in
+                              EntryRow(entry: entry)
+                              if entry.id != store.entries.prefix(5).last?.id {
+                                  Divider().opacity(0.4)
+                              }
+                          }
+                      }
+                  }
+                  .cardStyle()
+              }
+          }
+
+          // MARK: - 柱状图
+
+          struct BarChart: View {
+              let data: [(String, Double)]
+              var height: CGFloat = 90
+
+              var body: some View {
+                  let peak = max(data.map({ $0.1 }).max() ?? 0, 1)
+                  HStack(alignment: .bottom, spacing: 8) {
+                      ForEach(data.indices, id: \.self) { index in
+                          VStack(spacing: 6) {
+                              Spacer(minLength: 0)
+                              RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                  .fill(data[index].1 > 0 ? Theme.accent.opacity(0.9) : Color.primary.opacity(0.08))
+                                  .frame(height: max(3, height * CGFloat(data[index].1 / peak)))
+                              Text(data[index].0)
+                                  .font(.system(size: 10, design: .rounded))
+                                  .foregroundStyle(.secondary)
+                          }
+                          .frame(maxWidth: .infinity)
+                      }
+                  }
+                  .frame(height: height + 22, alignment: .bottom)
+              }
+          }
+
+          // MARK: - 明细
+
+          struct DetailView: View {
+              @EnvironmentObject var store: Store
+              @State private var selectedCategory: String? = nil
+
+              private var filtered: [Entry] {
+                  guard let c = selectedCategory else { return store.entries }
+                  return store.entries.filter { $0.category == c }
+              }
+
+              private var grouped: [(Date, [Entry])] {
+                  let cal = Calendar.current
+                  let dict = Dictionary(grouping: filtered) { cal.startOfDay(for: $0.date) }
+                  return dict.map { ($0.key, $0.value.sorted { $0.date > $1.date }) }.sorted { $0.0 > $1.0 }
+              }
+
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(spacing: 16) {
+                              categoryChips
+
+                              if filtered.isEmpty {
+                                  EmptyHint().padding(.top, 40)
+                              } else {
+                                  ForEach(grouped.indices, id: \.self) { gi in
+                                      VStack(alignment: .leading, spacing: 10) {
+                                          HStack {
+                                              Text(Fmt.day(grouped[gi].0)).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                                              Spacer()
+                                              Text("¥\(Fmt.money(grouped[gi].1.reduce(0) { $0 + $1.amount }))")
+                                                  .font(.system(size: 12, weight: .medium, design: .rounded))
+                                                  .foregroundStyle(.secondary)
+                                                  .monospacedDigit()
+                                          }
+                                          VStack(spacing: 12) {
+                                              ForEach(grouped[gi].1) { entry in
+                                                  EntryRow(entry: entry)
+                                                      .contextMenu {
+                                                          Button(role: .destructive) {
+                                                              withAnimation { store.delete(entry) }
+                                                          } label: {
+                                                              Label("删除", systemImage: "trash")
+                                                          }
+                                                      }
+                                              }
+                                          }
+                                          .cardStyle()
+                                      }
+                                  }
+                              }
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 8)
+                          .padding(.bottom, 100)
+                      }
+                      .scrollIndicators(.hidden)
+                      .background(Theme.page)
+                      .navigationTitle("明细")
+                      .navigationBarTitleDisplayMode(.large)
+                  }
+              }
+
+              private var categoryChips: some View {
+                  ScrollView(.horizontal, showsIndicators: false) {
+                      HStack(spacing: 8) {
+                          chip(title: "全部", active: selectedCategory == nil) { selectedCategory = nil }
+                          ForEach(Categories.all, id: \.self) { name in
+                              chip(title: name, active: selectedCategory == name) {
+                                  selectedCategory = selectedCategory == name ? nil : name
+                              }
+                          }
+                      }
+                      .padding(.vertical, 2)
+                  }
+              }
+
+              private func chip(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+                  Button(action: action) {
+                      Text(title)
+                          .font(.system(size: 12, weight: .medium))
+                          .foregroundStyle(active ? Color.white : Color.primary.opacity(0.7))
+                          .padding(.horizontal, 12)
+                          .padding(.vertical, 7)
+                          .background(active ? Theme.accent : Color.primary.opacity(0.06), in: Capsule())
+                  }
+                  .buttonStyle(.plain)
+              }
+          }
+
+          // MARK: - 行
+
+          struct EntryRow: View {
+              let entry: Entry
+
+              var body: some View {
+                  HStack(spacing: 12) {
+                      Image(systemName: Categories.symbol(entry.category))
+                          .font(.system(size: 13))
+                          .foregroundStyle(Theme.accent)
+                          .frame(width: 34, height: 34)
+                          .background(Theme.accent.opacity(0.10), in: Circle())
+
+                      VStack(alignment: .leading, spacing: 2) {
+                          Text(entry.merchant)
+                              .font(.system(size: 14, weight: .medium))
+                              .lineLimit(1)
+                          Text("\(entry.category) · \(entry.channel) · \(Fmt.time(entry.date))")
+                              .font(.system(size: 11))
+                              .foregroundStyle(.secondary)
+                              .lineLimit(1)
+                      }
+
+                      Spacer(minLength: 8)
+
+                      Text("-\(Fmt.money(entry.amount))")
+                          .font(.system(size: 15, weight: .medium, design: .rounded))
+                          .monospacedDigit()
+                  }
+              }
+          }
+
+          struct EmptyHint: View {
+              var body: some View {
+                  VStack(spacing: 8) {
+                      Image(systemName: "tray")
+                          .font(.system(size: 20))
+                          .foregroundStyle(.tertiary)
+                      Text("还没有记录")
+                          .font(.system(size: 13))
+                          .foregroundStyle(.secondary)
+                      Text("截图后运行快捷指令，或在设置里看搭建步骤")
+                          .font(.system(size: 11))
+                          .foregroundStyle(.tertiary)
+                          .multilineTextAlignment(.center)
+                  }
+                  .frame(maxWidth: .infinity)
+                  .padding(.vertical, 22)
+              }
+          }
+
+          // MARK: - 统计
+
+          struct StatsView: View {
+              @EnvironmentObject var store: Store
+              @State private var monthOffset = 0
+
+              private var monthDate: Date {
+                  Calendar.current.date(byAdding: .month, value: monthOffset, to: Date()) ?? Date()
+              }
+
+              private var monthInterval: (Date, Date) {
+                  let cal = Calendar.current
+                  let start = cal.dateInterval(of: .month, for: monthDate)?.start ?? Date()
+                  let end = cal.date(byAdding: .month, value: 1, to: start) ?? Date()
+                  return (start, end)
+              }
+
+              private var entries: [Entry] { store.range(monthInterval.0, monthInterval.1) }
+
+              private var total: Double { entries.reduce(0) { $0 + $1.amount } }
+
+              private var daily: [(String, Double)] {
+                  let cal = Calendar.current
+                  let days = cal.range(of: .day, in: .month, for: monthInterval.0)?.count ?? 30
+                  var out: [(String, Double)] = []
+                  for i in 0..<days {
+                      guard let day = cal.date(byAdding: .day, value: i, to: monthInterval.0) else { continue }
+                      let sum = store.range(day, cal.date(byAdding: .day, value: 1, to: day) ?? day).reduce(0) { $0 + $1.amount }
+                      out.append((String(i + 1), sum))
+                  }
+                  return out
+              }
+
+              private var byCategory: [(String, Double)] {
+                  Dictionary(grouping: entries, by: { $0.category })
+                      .map { ($0.key, $0.value.reduce(0) { $0 + $1.amount }) }
+                      .sorted { $0.1 > $1.1 }
+              }
+
+              private var byChannel: [(String, Double)] {
+                  Dictionary(grouping: entries, by: { $0.channel })
+                      .map { ($0.key, $0.value.reduce(0) { $0 + $1.amount }) }
+                      .sorted { $0.1 > $1.1 }
+              }
+
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(spacing: 16) {
+                              monthSwitcher.cardStyle()
+
+                              VStack(alignment: .leading, spacing: 10) {
+                                  Text("每日支出").font(.system(size: 13, weight: .semibold))
+                                  BarChart(data: daily, height: 100)
+                              }
+                              .cardStyle()
+
+                              if !byCategory.isEmpty {
+                                  VStack(alignment: .leading, spacing: 12) {
+                                      Text("分类排行").font(.system(size: 13, weight: .semibold))
+                                      ForEach(byCategory.indices, id: \.self) { index in
+                                          HStack {
+                                              Text("\(index + 1)")
+                                                  .font(.system(size: 11, design: .rounded, weight: .medium))
+                                                  .foregroundStyle(.tertiary)
+                                                  .frame(width: 16)
+                                              Text(byCategory[index].0).font(.system(size: 13))
+                                              Spacer()
+                                              Text("\(Int((byCategory[index].1 / max(total, 0.01)) * 100))%")
+                                                  .font(.system(size: 11))
+                                                  .foregroundStyle(.secondary)
+                                              Text("¥\(Fmt.money(byCategory[index].1))")
+                                                  .font(.system(size: 13, weight: .medium, design: .rounded))
+                                                  .monospacedDigit()
+                                          }
+                                      }
+                                  }
+                                  .cardStyle()
+                              }
+
+                              if !byChannel.isEmpty {
+                                  VStack(alignment: .leading, spacing: 10) {
+                                      Text("渠道").font(.system(size: 13, weight: .semibold))
+                                      ForEach(byChannel.indices, id: \.self) { index in
+                                          HStack {
+                                              Text(byChannel[index].0).font(.system(size: 13))
+                                              Spacer()
+                                              Text("¥\(Fmt.money(byChannel[index].1))")
+                                                  .font(.system(size: 13, weight: .medium, design: .rounded))
+                                                  .monospacedDigit()
+                                          }
+                                      }
+                                  }
+                                  .cardStyle()
+                              }
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 8)
+                          .padding(.bottom, 100)
+                      }
+                      .scrollIndicators(.hidden)
+                      .background(Theme.page)
+                      .navigationTitle("统计")
+                      .navigationBarTitleDisplayMode(.large)
+                  }
+              }
+
+              private var monthSwitcher: some View {
+                  HStack {
+                      Button {
+                          withAnimation { monthOffset -= 1 }
+                      } label: {
+                          Image(systemName: "chevron.left").font(.system(size: 13, weight: .medium))
+                      }
+                      .buttonStyle(.plain)
+
+                      Spacer()
+
+                      VStack(spacing: 2) {
+                          Text(monthTitle).font(.system(size: 14, weight: .semibold))
+                          Text("合计 ¥\(Fmt.money(total))")
+                              .font(.system(size: 12, design: .rounded))
+                              .foregroundStyle(.secondary)
+                              .monospacedDigit()
+                      }
+
+                      Spacer()
+
+                      Button {
+                          withAnimation { monthOffset += 1 }
+                      } label: {
+                          Image(systemName: "chevron.right").font(.system(size: 13, weight: .medium))
+                      }
+                      .buttonStyle(.plain)
+                      .disabled(monthOffset >= 0)
+                      .opacity(monthOffset >= 0 ? 0.3 : 1)
+                  }
+              }
+
+              private var monthTitle: String {
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyy年M月"
+                  return f.string(from: monthDate)
+              }
+          }
+
+          // MARK: - 设置
+
+          struct SettingsView: View {
+              @EnvironmentObject var store: Store
+              @State private var showingClear = false
+              @State private var exportURL: URL?
+
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(spacing: 16) {
+                              guideCard
+
+                              VStack(alignment: .leading, spacing: 12) {
+                                  Text("数据").font(.system(size: 13, weight: .semibold))
+                                  if let url = exportURL {
+                                      ShareLink(item: url) {
+                                          row(icon: "square.and.arrow.up", title: "导出 CSV", detail: "\(store.entries.count) 笔")
+                                      }
+                                  }
+                                  Button {
+                                      exportURL = makeCSV()
+                                  } label: {
+                                      row(icon: "doc.text", title: "生成 CSV 文件", detail: "可在 Numbers 或 Excel 打开")
+                                  }
+                                  .buttonStyle(.plain)
+
+                                  Button {
+                                      showingClear = true
+                                  } label: {
+                                      row(icon: "trash", title: "清空所有记录", detail: "不可恢复", danger: true)
+                                  }
+                                  .buttonStyle(.plain)
+                              }
+                              .cardStyle()
+
+                              VStack(alignment: .leading, spacing: 8) {
+                                  Text("关于").font(.system(size: 13, weight: .semibold))
+                                  Text("流水 1.0 · 本地存储，不联网，不上传")
+                                      .font(.system(size: 12))
+                                      .foregroundStyle(.secondary)
+                                  Text("截图识别交给系统快捷指令，App 只负责解析与统计。")
+                                      .font(.system(size: 12))
+                                      .foregroundStyle(.secondary)
+                              }
+                              .frame(maxWidth: .infinity, alignment: .leading)
+                              .cardStyle()
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 8)
+                          .padding(.bottom, 100)
+                      }
+                      .scrollIndicators(.hidden)
+                      .background(Theme.page)
+                      .navigationTitle("设置")
+                      .navigationBarTitleDisplayMode(.large)
+                      .confirmationDialog("确定清空所有记录？", isPresented: $showingClear, titleVisibility: .visible) {
+                          Button("清空", role: .destructive) { store.clear() }
+                          Button("取消", role: .cancel) {}
+                      }
+                  }
+              }
+
+              private var guideCard: some View {
+                  VStack(alignment: .leading, spacing: 12) {
+                      HStack(spacing: 6) {
+                          Image(systemName: "bolt.badge.automatic").font(.system(size: 12)).foregroundStyle(Theme.accent)
+                          Text("自动记账怎么搭").font(.system(size: 13, weight: .semibold))
+                      }
+
+                      step(1, "打开「快捷指令」→ 新建快捷指令")
+                      step(2, "添加操作「截屏」，再添加「从图像中提取文本」")
+                      step(3, "搜索本 App 名「流水」，选「从截图文字记账」，把上一步的文本传进去")
+                      step(4, "在设置里把这个快捷指令绑定到「轻点背面两下」")
+                      step(5, "付款完成后轻点背面 → 自动截图识别 → 回到 App 就能看到这笔")
+
+                      Divider().opacity(0.5)
+
+                      Text("也可以建个人自动化：App「微信」或「支付宝」关闭时自动运行上面这套流程。")
+                          .font(.system(size: 11))
+                          .foregroundStyle(.secondary)
+                  }
+                  .cardStyle()
+              }
+
+              private func step(_ index: Int, _ text: String) -> some View {
+                  HStack(alignment: .top, spacing: 8) {
+                      Text("\(index)")
+                          .font(.system(size: 10, weight: .semibold, design: .rounded))
+                          .foregroundStyle(.white)
+                          .frame(width: 16, height: 16)
+                          .background(Theme.accent, in: Circle())
+                      Text(text)
+                          .font(.system(size: 12))
+                          .foregroundStyle(.primary.opacity(0.85))
+                          .fixedSize(horizontal: false, vertical: true)
+                  }
+              }
+
+              private func row(icon: String, title: String, detail: String, danger: Bool = false) -> some View {
+                  HStack(spacing: 12) {
+                      Image(systemName: icon)
+                          .font(.system(size: 13))
+                          .foregroundStyle(danger ? Theme.warn : Theme.accent)
+                          .frame(width: 26, height: 26)
+                          .background((danger ? Theme.warn : Theme.accent).opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                      VStack(alignment: .leading, spacing: 1) {
+                          Text(title).font(.system(size: 13)).foregroundStyle(danger ? Theme.warn : Color.primary)
+                          Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                      }
+                      Spacer()
+                  }
+              }
+
+              private func makeCSV() -> URL? {
+                  let name = "流水-\(Int(Date().timeIntervalSince1970)).csv"
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                  do {
+                      try store.csv().write(to: url, atomically: true, encoding: .utf8)
+                      return url
+                  } catch {
+                      return nil
+                  }
+              }
+          }
+
+          // MARK: - 新增
+
+          struct AddEntryView: View {
+              @EnvironmentObject var store: Store
+              @Environment(\.dismiss) private var dismiss
+
+              @State private var amountText = ""
+              @State private var merchant = ""
+              @State private var category = "餐饮"
+              @State private var channel = "手动"
+              @State private var date = Date()
+              @State private var note = ""
+
+              private var amount: Double { Double(amountText.replacingOccurrences(of: ",", with: "")) ?? 0 }
+
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(spacing: 16) {
+                              VStack(spacing: 8) {
+                                  Text("金额").font(.system(size: 12)).foregroundStyle(.secondary)
+                                  HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                      Text("¥").font(.system(size: 20, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
+                                      TextField("0.00", text: $amountText)
+                                          .keyboardType(.decimalPad)
+                                          .font(.system(size: 36, weight: .semibold, design: .rounded))
+                                          .multilineTextAlignment(.center)
+                                          .frame(maxWidth: 200)
+                                  }
+                              }
+                              .frame(maxWidth: .infinity)
+                              .padding(.vertical, 20)
+                              .cardStyle()
+
+                              VStack(spacing: 14) {
+                                  field("商户", text: $merchant, placeholder: "例如 星巴克")
+                                  Divider().opacity(0.4)
+                                  HStack {
+                                      Text("时间").font(.system(size: 13))
+                                      Spacer()
+                                      DatePicker("", selection: $date, displayedComponents: [.date, .hourAndMinute])
+                                          .labelsHidden()
+                                  }
+                                  Divider().opacity(0.4)
+                                  HStack {
+                                      Text("渠道").font(.system(size: 13))
+                                      Spacer()
+                                      Picker("", selection: $channel) {
+                                          Text("手动").tag("手动")
+                                          Text("支付宝").tag("支付宝")
+                                          Text("微信").tag("微信")
+                                      }
+                                      .pickerStyle(.segmented)
+                                      .frame(width: 190)
+                                  }
+                              }
+                              .cardStyle()
+
+                              VStack(alignment: .leading, spacing: 10) {
+                                  Text("分类").font(.system(size: 13, weight: .semibold))
+                                  LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 8)], spacing: 8) {
+                                      ForEach(Categories.all, id: \.self) { name in
+                                          Button {
+                                              category = name
+                                          } label: {
+                                              Text(name)
+                                                  .font(.system(size: 12, weight: .medium))
+                                                  .foregroundStyle(category == name ? Color.white : Color.primary.opacity(0.75))
+                                                  .frame(maxWidth: .infinity)
+                                                  .padding(.vertical, 8)
+                                                  .background(category == name ? Theme.accent : Color.primary.opacity(0.06), in: Capsule())
+                                          }
+                                          .buttonStyle(.plain)
+                                      }
+                                  }
+                              }
+                              .cardStyle()
+                          }
+                          .padding(16)
+                      }
+                      .background(Theme.page)
+                      .navigationTitle("记一笔")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("取消") { dismiss() }
+                          }
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("保存") {
+                                  let entry = Entry(amount: amount, merchant: merchant.isEmpty ? "手动记账" : merchant, category: category, channel: channel, note: note, date: date)
+                                  _ = store.add(entry)
+                                  dismiss()
+                              }
+                              .disabled(amount <= 0)
+                              .fontWeight(.semibold)
+                          }
+                      }
+                  }
+                  .presentationDetents([.large])
+              }
+
+              private func field(_ title: String, text: Binding<String>, placeholder: String) -> some View {
+                  HStack {
+                      Text(title).font(.system(size: 13))
+                      Spacer()
+                      TextField(placeholder, text: text)
+                          .font(.system(size: 13))
+                          .multilineTextAlignment(.trailing)
+                  }
+              }
+          }
+
+          // MARK: - 入口
+
+          @main
+          struct LedgerFlowApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      RootView()
+                          .environmentObject(Store.shared)
+                          .tint(Theme.accent)
+                  }
+              }
+          }
+          SWIFT_EOF
+          cat > Tools/make_icon.py <<'PY_EOF'
+          import json
+          import os
+
+          from PIL import Image, ImageDraw
+
+          SIZE = 1024
+          BG = (17, 19, 21)
+          WHITE = (241, 243, 241)
+          ACCENT = (33, 158, 140)
+
+          root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+          out_dir = os.path.join(root, "Sources", "Assets.xcassets", "AppIcon.appiconset")
+          os.makedirs(out_dir, exist_ok=True)
+
+          canvas = Image.new("RGB", (SIZE, SIZE), BG)
+          mask = Image.new("L", (SIZE, SIZE), 0)
+          ImageDraw.Draw(mask).rounded_rectangle([0, 0, SIZE - 1, SIZE - 1], radius=228, fill=255)
+          canvas.paste(Image.new("RGB", (SIZE, SIZE), BG), (0, 0), mask)
+
+          draw = ImageDraw.Draw(canvas)
+          bar_w = 88
+          gap = 48
+          heights = [248, 372, 508]
+          total_w = bar_w * 3 + gap * 2
+          start_x = (SIZE - total_w) // 2
+          base_y = 706
+
+          for index, height in enumerate(heights):
+              x = start_x + index * (bar_w + gap)
+              color = ACCENT if index == 2 else WHITE
+              draw.rounded_rectangle([x, base_y - height, x + bar_w, base_y], radius=44, fill=color)
+
+          draw.rounded_rectangle([start_x, base_y + 52, start_x + total_w, base_y + 66], radius=7, fill=(70, 74, 74))
+
+          canvas.save(os.path.join(out_dir, "icon-1024.png"), "PNG")
+
+          contents = {
+              "images": [
+                  {"filename": "icon-1024.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"}
+              ],
+              "info": {"author": "xcode", "version": 1},
+          }
+          with open(os.path.join(out_dir, "Contents.json"), "w", encoding="utf-8") as handle:
+              json.dump(contents, handle, ensure_ascii=False, indent=2)
+
+          assets_contents = {"info": {"author": "xcode", "version": 1}}
+          with open(os.path.join(root, "Sources", "Assets.xcassets", "Contents.json"), "w", encoding="utf-8") as handle:
+              json.dump(assets_contents, handle, ensure_ascii=False, indent=2)
+
+          print("icon written to", out_dir)
+          PY_EOF
+          python3 -m venv .venv
+          . .venv/bin/activate
+          pip install --quiet pillow
+          python Tools/make_icon.py
+          ls -R Sources
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: |
+          set -o pipefail
+          xcodebuild -project LedgerFlow.xcodeproj \
+            -target LedgerFlow \
+            -configuration Release \
+            -sdk iphoneos \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Package IPA
+        run: |
+          APP=$(find "$GITHUB_WORKSPACE" -name "LedgerFlow.app" -type d | head -n 1)
+          echo "found: $APP"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry Liushui-unsigned.ipa Payload
+          ls -lh Liushui-unsigned.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Liushui-unsigned-ipa
+          path: out/Liushui-unsigned.ipa
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: 流水 1.0 unsigned IPA
+          body: |
+            未签名 IPA，用 Sideloadly 签名安装。
+            免费 Apple ID 有效期 7 天，到期重签同一个包即可，数据保留。
+          files: out/Liushui-unsigned.ipa
+
+      - name: Keep build log tail
+        if: failure()
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/build.log" ]; then
+            tail -c 60000 "$GITHUB_WORKSPACE/build.log" > "$GITHUB_WORKSPACE/tail.log"
+          else
+            echo "no build log produced" > "$GITHUB_WORKSPACE/tail.log"
+          fi
+
+      - name: Publish failure log
+        if: failure()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-failed-${{ github.run_number }}
+          name: Build failed - log
+          body_path: tail.log
